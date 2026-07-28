@@ -32,10 +32,10 @@ class CouncilRunContext:
     budget: RunBudget | None = None
 
     # Provider data policy: "confidential" | "internal" | "public"
-    provider_data_policy: str = "public"  # public allows all configured providers; use "internal" for local-only
+    provider_data_policy: str = "internal"  # secure default: code and memory stay on trusted providers
 
     # Implicit HTTP fallback OFF by default (P0 #6)
-    implicit_http_fallback: bool = True  # allow HTTP fallback by default (backward compat)
+    implicit_http_fallback: bool = False  # fail closed unless a caller explicitly opts in
 
     # ── P1 #8: Cancellation token ──
     # threading.Event — при .set() council должен остановиться.
@@ -284,3 +284,20 @@ def sanitize_recalled(text: str | None, source: str, memory_type: str) -> Recall
             provenance=[],
             injection_signals=[f"sanitization_failed:{type(exc).__name__}"],
         )
+
+
+# HERMES-SECURITY-INTEGRATION-20260728: authoritative shared trust implementation.
+try:
+    import os as _trust_os, sys as _trust_sys
+    from pathlib import Path as _TrustPath
+    _trust_lib = _TrustPath(_trust_os.environ.get("HERMES_HOME", str(_TrustPath.home() / ".hermes"))).expanduser() / "lib"
+    if str(_trust_lib) not in _trust_sys.path:
+        _trust_sys.path.insert(0, str(_trust_lib))
+    from hermes_trust_core import (
+        RecalledItem as RecalledItem,
+        detect_injection_signals as detect_injection_signals,
+        sanitize_recalled as sanitize_recalled,
+    )
+except Exception as _trust_exc:
+    if _trust_os.environ.get("HERMES_SECURITY_STRICT", "1").lower() not in {"0", "false", "no", "off"}:
+        raise RuntimeError(f"shared hermes_trust_core unavailable: {_trust_exc}") from _trust_exc

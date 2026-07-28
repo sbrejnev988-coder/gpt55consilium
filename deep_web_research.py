@@ -555,20 +555,24 @@ def _fetch(url: str, timeout: int, cache_ttl_seconds: int, force_refresh: bool, 
                 pass
         body = raw_bytes.decode(charset, "replace")
         error = ""
-    except ImportError:
-        # Fallback: original urllib (should not happen in normal deployment)
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain,application/json;q=0.8,*/*;q=0.2"})
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                raw = resp.read(MAX_FETCH_BYTES)
-                ctype = resp.headers.get("content-type", "")
-                charset = resp.headers.get_content_charset() or "utf-8"
-                body = raw.decode(charset, "replace")
-                status = getattr(resp, "status", 200)
-                error = ""
-        except Exception as exc:
-            status, ctype, body, error = 0, "", "", _redact(str(exc))[:1000]
+    except ImportError as exc:
+        # HERMES-SECURITY-INTEGRATION-20260728: fail closed. The legacy urllib path may be enabled only for an
+        # explicitly public, operator-approved compatibility run.
+        if os.environ.get("OMNICOUNCIL_ALLOW_UNSAFE_URLLIB_FALLBACK", "0").lower() not in {"1", "true", "yes"}:
+            status, ctype, body, error = 0, "", "", "ssrf_safe_http_unavailable"
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain,application/json;q=0.8,*/*;q=0.2"})
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    raw = resp.read(MAX_FETCH_BYTES)
+                    ctype = resp.headers.get("content-type", "")
+                    charset = resp.headers.get_content_charset() or "utf-8"
+                    body = raw.decode(charset, "replace")
+                    status = getattr(resp, "status", 200)
+                    error = "unsafe_urllib_fallback_explicitly_enabled"
+            except Exception as fallback_exc:
+                status, ctype, body, error = 0, "", "", _redact(str(fallback_exc))[:1000]
     except Exception as exc:
         status, ctype, body, error = 0, "", "", _redact(str(exc))[:1000]
     con.execute(

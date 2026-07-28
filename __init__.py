@@ -1,4 +1,4 @@
-"""hermes-omnicouncil v5.5.0 — multi-model agentic council with evidence/probe/prosecutor/compiler loops.
+"""hermes-omnicouncil v5.6.3 — multi-model agentic council with evidence/probe/prosecutor/compiler loops.
 
 Features:
 - Swappable models (model/member_models/judge_model/research_model — any provider via provider:model syntax)
@@ -20,9 +20,11 @@ import json
 import logging
 import math
 import os as _os
+import posixpath
 import random
 import re
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -370,7 +372,7 @@ _deep_spec.loader.exec_module(_deep_web_research)
 # ═══════════════════════════════════════════════════════════════════════
 #  Model routing — any provider+model pair Hermes can call
 # ═══════════════════════════════════════════════════════════════════════
-VERSION = "5.6.2-code-review"
+VERSION = "5.6.3-cross-plugin-v2"
 
 # ── Model ref parser ──────────────────────────────────────────────────
 def parse_model_ref(ref: str) -> "tuple[str|None, str]":
@@ -478,6 +480,9 @@ MAX_REQUEST_JITTER_MS = 30_000
 SAFE_AGENT_TOOLS = [
     "memory_wiki_query",
     "memory_wiki_pack_context",
+    "memory_wiki_code_claim_query",
+    "memory_wiki_symbol_history",
+    "memory_wiki_repository_context",
     "read_file",
     "search_files",
     "web_search",
@@ -485,67 +490,9 @@ SAFE_AGENT_TOOLS = [
     "web_research_brief",
     "skill_view",
     "skills_list",
-]
-
-SAFE_AGENT_TOOLSET_NAMES = ["memory", "file_read", "web", "skills_read"]
-
-# ── Council denied tools: models may propose patches but NEVER apply them ──
-COUNCIL_DENIED_TOOLS: set[str] = {
-    "write_file",
-    "edit_file",
-    "apply_patch",
-    "terminal",
-    "shell",
-    "run_command",
-    "delete_file",
-    "move_file",
-    "rename_file",
-    "git_commit",
-    "git_push",
-    "patch",
-}
-
-COUNCIL_ALLOWED_TOOLS: set[str] = {
-    # Memory Wiki read
-    "memory_wiki_query",
-    "memory_wiki_pack_context",
-    "memory_wiki_get_project_context",
-    "memory_wiki_graph_query",
-    "memory_wiki_why_believe",
-    "memory_wiki_recent_changes",
-    "memory_wiki_health",
-    "memory_wiki_get_page",
-
-    # Memory Wiki safe write — only через blackboard namespace
-    "memory_wiki_write_firewall",
-    "memory_wiki_add_claim",
-    "memory_wiki_add_evidence",
-    "memory_wiki_add_decision",
-    "memory_wiki_add_task_capsule",
-    "memory_wiki_post_task",
-
-    # Memory Wiki code claims (Phase 4)
-    "memory_wiki_code_claim_add",
-    "memory_wiki_code_claim_query",
-    "memory_wiki_symbol_history",
-    "memory_wiki_repository_context",
-    "memory_wiki_invalidate_revision",
-    "memory_wiki_patch_outcome_add",
-
-    # File read only
-    "read_file",
-    "search_files",
-
-    # Optional read/research
-    "web_search",
-    "web_extract",
-    "skills_list",
-    "skill_view",
-
-    # Code Shrinker — read-only context tools (Phase 5)
-    "project.scan",
+    # Code Shrinker context operations are read-only with respect to the
+    # workspace. context.create/expand mutate only ephemeral server sessions.
     "project.map",
-    "project.snapshot",
     "project.watch_status",
     "project.changed_symbols",
     "file.contracts",
@@ -559,6 +506,41 @@ COUNCIL_ALLOWED_TOOLS: set[str] = {
     "artifact.copy_text",
     "artifact.list",
     "artifact.stats",
+]
+
+SAFE_AGENT_TOOLSET_NAMES = ["memory", "file_read", "web", "skills_read", "code_context"]
+
+# Models may propose changes but never execute workspace/git/patch lifecycle writes.
+COUNCIL_DENIED_TOOLS: set[str] = {
+    "write_file", "edit_file", "apply_patch", "terminal", "shell",
+    "run_command", "delete_file", "move_file", "rename_file",
+    "git_commit", "git_push", "patch", "patch.propose",
+    "patch.validate", "patch.apply", "project.scan",
+    "memory_wiki_code_claim_add", "memory_wiki_invalidate_revision",
+    "memory_wiki_patch_outcome_add",
+}
+
+COUNCIL_ALLOWED_TOOLS: set[str] = {
+    # Memory Wiki reads.
+    "memory_wiki_query", "memory_wiki_pack_context",
+    "memory_wiki_get_project_context", "memory_wiki_graph_query",
+    "memory_wiki_why_believe", "memory_wiki_recent_changes",
+    "memory_wiki_health", "memory_wiki_get_page",
+    "memory_wiki_code_claim_query", "memory_wiki_symbol_history",
+    "memory_wiki_repository_context",
+    # Durable blackboard writes only; broker forces the namespace.
+    "memory_wiki_write_firewall", "memory_wiki_add_claim",
+    "memory_wiki_add_evidence", "memory_wiki_add_decision",
+    "memory_wiki_add_task_capsule", "memory_wiki_post_task",
+    # File/web/skill reads.
+    "read_file", "search_files", "web_search", "web_extract",
+    "web_research_brief", "skills_list", "skill_view",
+    # Code Shrinker read/ephemeral-context operations.
+    "project.map", "project.watch_status", "project.changed_symbols",
+    "file.contracts", "symbol.source", "symbol.context",
+    "context.create", "context.expand", "context.inspect",
+    "artifact.get", "artifact.get_chunk", "artifact.copy_text",
+    "artifact.list", "artifact.stats",
 }
 
 MUTATION_POLICY: dict[str, str] = {
@@ -681,7 +663,7 @@ STATIC_TOOLSETS = {
 SCHEMA = {
     "name": "hermes_omnicouncil",
     "description": (
-        "Hermes OmniCouncil v5.5.0: multi-model agentic council with shared blackboard, message rounds, "
+        "Hermes OmniCouncil v5.6.3: multi-model agentic council with shared blackboard, message rounds, "
         "safe memory/web/file tools, swappable models, web_research_brief, and deep_web_crawl. "
         "Agents collaborate via blackboard notes, peer review, and directed messages. "
         "Adds Evidence Ledger, Plan→Probe→Decide, Prosecutor, forced dissent, lesson extraction, and Judge-as-Compiler."
@@ -691,6 +673,15 @@ SCHEMA = {
         "properties": {
             "task": {"type": "string", "description": "Задача/вопрос для OmniCouncil."},
             "context": {"type": "string", "description": "Дополнительный контекст."},
+            "repository_id": {"type": "string", "description": "Stable Code Shrinker repository slot, for example owner/repository."},
+            "repository_path": {"type": "string", "description": "Optional allowed repository root. When supplied OmniCouncil asks Code Shrinker to scan/bind the slot before context.create."},
+            "target_file": {"type": "string", "description": "Target file passed to Code Shrinker context.create."},
+            "target_symbol": {"type": "string", "description": "Optional target symbol/function/class for exact context and callers/tests."},
+            "commit_sha": {"type": "string", "description": "Optional current commit/revision propagated into coverage_manifest."},
+            "code_context_mode": {"type": "string", "enum": ["off", "auto", "required"], "default": "auto", "description": "auto=use cross-plugin context when repository_id+target_file or coverage_manifest are present; required=fail closed if orchestration fails."},
+            "code_context_token_budget": {"type": "integer", "default": 8000, "description": "Code Shrinker context.create token budget."},
+            "code_context_chars": {"type": "integer", "default": 30000, "description": "Maximum serialized Code Shrinker packet characters injected into council context."},
+            "coverage_manifest": {"type": "object", "description": "Optional prebuilt Code Shrinker coverage manifest. Normalized to protocol v2 before Memory Wiki recall."},
             "mode": {"type": "string", "enum": ["advise", "edit_plan", "review", "debug"], "default": "edit_plan"},
             "preset": {"type": "string", "enum": list(CONSILIUM_PRESETS), "default": "deep"},
             "model": {"type": "string", "default": DEFAULT_MODEL, "description": "Модель по умолчанию для всех агентов. Используйте provider:model синтаксис (напр. openrouter:anthropic/claude-sonnet-4)."},
@@ -709,15 +700,14 @@ SCHEMA = {
             "max_tokens": {"type": "integer", "default": DEFAULT_MAX_TOKENS},
             "judge_max_tokens": {"type": "integer", "default": DEFAULT_JUDGE_MAX_TOKENS},
             "use_cache": {"type": "boolean", "default": True},
-            "provider_data_policy": {"type": "string", "enum": ["confidential", "internal", "public"], "default": "public", "description": "Data policy for provider routing: confidential=local only, internal=local+trusted proxy, public=any configured provider."},
-            "implicit_http_fallback": {"type": "boolean", "default": True, "description": "Allow implicit HTTP provider fallback (backward compat)."},
+            "provider_data_policy": {"type": "string", "enum": ["confidential", "internal", "public"], "default": "internal", "description": "Data policy for provider routing: confidential=local only, internal=local+trusted proxy, public=any configured provider."},
+            "implicit_http_fallback": {"type": "boolean", "default": False, "description": "Fail closed; enable HTTP fallback only for an explicitly public run."},
             "max_total_tokens": {"type": "integer", "default": 1_000_000, "description": "Total token budget for entire council run."},
             "max_cost_usd": {"type": "number", "default": 5.0, "description": "Total cost budget (USD)."},
             "max_wall_time_seconds": {"type": "number", "default": 600, "description": "Total wall-clock time limit (seconds)."},
             "max_model_calls": {"type": "integer", "default": 50, "description": "Maximum model calls allowed."},
             "cache_ttl_seconds": {"type": "integer", "default": CACHE_TTL},
             "force_refresh": {"type": "boolean", "default": False},
-            "dry_run": {"type": "boolean", "default": False, "description": "Return budget/latency estimate and resolved orchestration plan without model calls."},
             "collaborate": {"type": "boolean", "default": True},
             "collaboration_rounds": {"type": "integer", "default": DEFAULT_COLLABORATION_ROUNDS},
             "message_rounds": {"type": "integer", "default": 1, "description": "Раунды обмена сообщениями между агентами."},
@@ -1487,50 +1477,36 @@ def broker_tool_call(agent: str, tool_name: str, args: dict[str, Any]) -> dict[s
     # Получить CouncilRunContext из ContextVar (P0 #1 fix — наследуется в workers)
     run_ctx: CouncilRunContext | None = _ACTIVE_RUN_CTX.get()
 
-    # P0 fix: mutation tools MUST have CouncilRunContext — fail-closed
+    # Durable writes require an active isolated council context. Read tools must
+    # never be misclassified as mutations or have their query arguments rewritten.
     _MEMORY_MUTATION_TOOLS = {
-        "memory_wiki_add_claim", "memory_wiki_add_decision", "memory_wiki_add_evidence",
-        "memory_wiki_add_entity", "memory_wiki_add_relation", "memory_wiki_update_claim",
+        "memory_wiki_write_firewall",
+        "memory_wiki_add_claim",
+        "memory_wiki_add_decision",
+        "memory_wiki_add_evidence",
+        "memory_wiki_add_task_capsule",
         "memory_wiki_post_task",
-
-    # Memory Wiki code claims (Phase 4)
-    "memory_wiki_code_claim_add",
-    "memory_wiki_code_claim_query",
-    "memory_wiki_symbol_history",
-    "memory_wiki_repository_context",
-    "memory_wiki_invalidate_revision",
-    "memory_wiki_patch_outcome_add", "memory_wiki_add_task_capsule",
     }
     if run_ctx is None and tool_name in _MEMORY_MUTATION_TOOLS:
         return {
-            "ok": False, "error": "missing_council_run_context",
-            "detail": "Durable memory mutations require an active council context. This tool call bypassed context propagation.",
+            "ok": False,
+            "error": "missing_council_run_context",
+            "detail": "Durable memory mutations require an active council context.",
         }
 
-    # ── P1 #8: Cancellation check for tool calls ──
     if run_ctx is not None and run_ctx.is_cancelled():
         return {"ok": False, "error": "council_cancelled", "detail": "Tool call blocked: council is cancelled"}
     if run_ctx is not None and run_ctx.budget and not run_ctx.budget.can_call_tool():
-        return {"ok": False, "error": "tool_budget_exhausted", "detail": f"Too many tool calls: {run_ctx.budget.tool_calls}/{run_ctx.budget.max_tool_calls}"}
+        return {
+            "ok": False,
+            "error": "tool_budget_exhausted",
+            "detail": f"Too many tool calls: {run_ctx.budget.tool_calls}/{run_ctx.budget.max_tool_calls}",
+        }
     if run_ctx is not None and run_ctx.budget:
         run_ctx.budget.record_tool_call()
 
-    # Force blackboard namespace for memory_wiki writes
-    if tool_name.startswith("memory_wiki_add_") or tool_name in {
-        "memory_wiki_post_task",
-
-    # Memory Wiki code claims (Phase 4)
-    "memory_wiki_code_claim_add",
-    "memory_wiki_code_claim_query",
-    "memory_wiki_symbol_history",
-    "memory_wiki_repository_context",
-    "memory_wiki_invalidate_revision",
-    "memory_wiki_patch_outcome_add",
-        "memory_wiki_write_firewall",
-    }:
-        if run_ctx is not None:
-            args = force_blackboard_namespace(run_ctx, agent, tool_name, args)
-        # P0 #2 fix: НЕТ legacy fallback. Без CouncilRunContext — ошибка.
+    if tool_name in _MEMORY_MUTATION_TOOLS:
+        args = force_blackboard_namespace(run_ctx, agent, tool_name, args)
 
     # Enforce readonly workspace policy
     if tool_name in {"read_file", "search_files"}:
@@ -2301,13 +2277,303 @@ def _persist_council_lessons(task: str, lessons: list[dict[str, Any]], result: d
 
 
 # ═══════════════════════════════════════════════════════════════
+#  Cross-plugin context orchestration (Code Shrinker → Memory Wiki)
+# ═══════════════════════════════════════════════════════════════
+def _unwrap_tool_payload(value: Any) -> dict[str, Any]:
+    """Best-effort MCP/result unwrapping without trusting arbitrary object types."""
+    current = value
+    for _ in range(5):
+        if isinstance(current, str):
+            text = current.strip()
+            if not text:
+                return {}
+            try:
+                current = json.loads(text)
+                continue
+            except Exception:
+                return {"text": text}
+        if not isinstance(current, dict):
+            return {}
+        if current.get("isError") is True:
+            content = current.get("content")
+            message = "MCP tool returned an error"
+            if isinstance(content, list):
+                for item in content:
+                    if isinstance(item, dict) and isinstance(item.get("text"), str):
+                        message = item["text"].strip() or message
+                        break
+            return {"ok": False, "error": message}
+        content = current.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    try:
+                        current = json.loads(item["text"])
+                    except Exception:
+                        current = {"text": item["text"]}
+                    break
+            else:
+                return current
+            continue
+        for key in ("data", "result", "payload"):
+            nested = current.get(key)
+            if isinstance(nested, (dict, str)):
+                current = nested
+                break
+        else:
+            return current
+    return current if isinstance(current, dict) else {}
+
+
+def _canonical_coverage_manifest(raw: Any, repository_id: str = "") -> dict[str, Any]:
+    """Normalize protocol v1/v2 manifests to the strict v2 exchange shape."""
+    if not isinstance(raw, dict):
+        raise ValueError("coverage_manifest must be an object")
+    source_version = int(raw.get("protocol_version", 1) or 1)
+    if source_version not in {1, 2}:
+        raise ValueError(f"unsupported coverage protocol_version: {source_version}")
+    repo = str(repository_id or raw.get("repository_id") or "").strip()
+    entries = raw.get("covered") or []
+    if not isinstance(entries, list):
+        raise ValueError("coverage_manifest.covered must be an array")
+    if entries and not repo:
+        raise ValueError("repository_id is required for non-empty coverage_manifest")
+    if len(entries) > 10_000:
+        raise ValueError("coverage_manifest.covered exceeds 10000 entries")
+
+    normalized: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str, str]] = set()
+    for item in entries:
+        if not isinstance(item, dict):
+            raise ValueError("coverage entry must be an object")
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind in {"source", "exact-source"}:
+            kind = "exact_source"
+        if kind not in {"exact_source", "contract", "diagnostic", "test", "project_map", "call_graph"}:
+            raise ValueError(f"unsupported coverage kind: {kind}")
+        raw_path = unicodedata.normalize("NFC", str(item.get("file_path") or "").strip()).replace("\\", "/")
+        path = posixpath.normpath(raw_path) if raw_path else ""
+        while path.startswith("./"):
+            path = path[2:]
+        if path == ".":
+            path = ""
+        if path.startswith("/") or path == ".." or path.startswith("../") or re.match(r"^[A-Za-z]:/", path):
+            raise ValueError(f"coverage file_path must be repository-relative: {path}")
+
+        def _digest(name: str) -> str:
+            value = str(item.get(name) or "").strip().lower()
+            if value.startswith("sha256:"):
+                value = value[7:]
+            if value and not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise ValueError(f"coverage {name} must be SHA-256")
+            return value
+
+        digest = _digest("content_hash")
+        diagnostic_digest = _digest("diagnostic_hash")
+        entry = {
+            "kind": kind,
+            "file_path": path,
+            "symbol_id": str(item.get("symbol_id") or "").strip()[:512],
+            "revision": str(item.get("revision") or item.get("symbol_revision") or "").strip()[:256],
+            "content_hash": digest,
+            "diagnostic_hash": diagnostic_digest,
+            "token_count": max(0, min(int(item.get("token_count") or 0), 10_000_000)),
+        }
+        identity = (entry["kind"], entry["file_path"], entry["symbol_id"], entry["revision"], entry["content_hash"] or entry["diagnostic_hash"])
+        if identity in seen:
+            continue
+        seen.add(identity)
+        normalized.append(entry)
+    return {
+        "protocol_version": 2,
+        "turn_id": str(raw.get("turn_id") or "")[:256],
+        "packet_id": str(raw.get("packet_id") or "")[:256],
+        "repository_id": repo,
+        "commit_sha": str(raw.get("commit_sha") or "")[:128],
+        "covered": normalized,
+        "created_at": max(0, int(raw.get("created_at") or time.time())),
+    }
+
+
+def _extract_context_text(result: Any, max_chars: int) -> tuple[str, dict[str, Any]]:
+    payload = _unwrap_tool_payload(result)
+    text = ""
+    for key in ("context", "packed_context", "text", "markdown"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            text = value.strip()
+            break
+    return _truncate_text(_redact(text), max_chars), payload
+
+
+def _call_code_shrinker(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    candidates = [
+        tool_name,
+        "mcp__code_shrinker__" + tool_name.replace(".", "_"),
+        "code_shrinker__" + tool_name.replace(".", "_"),
+    ]
+    errors: list[str] = []
+    for candidate in candidates:
+        raw = _call_runtime_tool(candidate, arguments)
+        payload = _unwrap_tool_payload(raw)
+        if payload and payload.get("ok") is not False and not payload.get("error"):
+            return payload
+        if payload:
+            errors.append(f"{candidate}:{payload.get('error') or payload.get('message') or 'unusable'}")
+    return {"ok": False, "error": "code_shrinker_unavailable", "attempts": errors[:6]}
+
+
+def _prepare_cross_plugin_context(
+    args: dict[str, Any],
+    task: str,
+    base_context: str,
+    memory_max_chars: int,
+    ledger: list[dict[str, Any]],
+) -> dict[str, Any]:
+    mode = str(args.get("code_context_mode") or "auto").strip().lower()
+    if mode not in {"off", "auto", "required"}:
+        mode = "auto"
+    result: dict[str, Any] = {
+        "mode": mode,
+        "status": "disabled" if mode == "off" else "not_requested",
+        "code_context": "",
+        "memory_context": "",
+        "coverage_manifest": None,
+        "context_token_ledger": {
+            "code_context_tokens_estimated": 0,
+            "memory_context_tokens_estimated": 0,
+            "dedup_saved_tokens": 0,
+        },
+    }
+    if mode == "off":
+        return result
+
+    repository_id = str(args.get("repository_id") or "").strip()
+    target_file = str(args.get("target_file") or "").strip()
+    supplied_manifest = args.get("coverage_manifest")
+    if not supplied_manifest and not (repository_id and target_file):
+        return result
+
+    try:
+        manifest = _canonical_coverage_manifest(supplied_manifest, repository_id) if supplied_manifest else None
+        packet_payload: dict[str, Any] = {}
+        if manifest is None:
+            repository_path = str(args.get("repository_path") or "").strip()
+            if repository_path:
+                scan = _call_code_shrinker("project.scan", {
+                    "repository_id": repository_id,
+                    "path": repository_path,
+                })
+                if scan.get("ok") is False and mode == "required":
+                    raise RuntimeError(f"project.scan failed: {scan.get('error')}")
+            create_payload = _call_code_shrinker("context.create", {
+                "repository_id": repository_id,
+                "task": {
+                    "description": task,
+                    "target": str(args.get("target_symbol") or "").strip(),
+                    "commitSha": str(args.get("commit_sha") or "").strip(),
+                },
+                "targetFile": target_file,
+                "tokenBudget": max(1000, min(int(args.get("code_context_token_budget") or 8000), 200_000)),
+                "qualityFloor": 0.95,
+                "mode": "safe",
+            })
+            if create_payload.get("ok") is False or create_payload.get("error"):
+                raise RuntimeError(f"context.create failed: {create_payload.get('error') or create_payload.get('message')}")
+            packet_payload = create_payload
+            manifest = _canonical_coverage_manifest(create_payload.get("coverage_manifest") or {}, repository_id)
+
+        code_chars = max(1000, min(int(args.get("code_context_chars") or 30_000), 120_000))
+        packet = packet_payload.get("packet") if isinstance(packet_payload.get("packet"), dict) else {}
+        if packet:
+            result["code_context"] = _truncate_text(_redact(_json(packet)), code_chars)
+
+        memory_enabled = (
+            _normalise_bool(args.get("auto_memory_context"), True)
+            and memory_max_chars > 0
+        )
+        if not memory_enabled:
+            result.update({
+                "status": "code_ready" if result["code_context"] else "manifest_ready",
+                "coverage_manifest": manifest,
+                "suppression_status": "not_requested",
+            })
+            result["context_token_ledger"] = {
+                "code_context_tokens_estimated": len(result["code_context"]) // 4,
+                "memory_context_tokens_estimated": 0,
+                "dedup_saved_tokens": 0,
+                "coverage_entries": len(manifest.get("covered") or []),
+            }
+            _add_evidence(
+                ledger,
+                "cross_plugin_context",
+                "Code Shrinker coverage was prepared; Memory Wiki prefetch was disabled by caller policy.",
+                repository_id=repository_id or manifest.get("repository_id", ""),
+                coverage_entries=len(manifest.get("covered") or []),
+                memory_requested=False,
+            )
+            return result
+
+        memory_args: dict[str, Any] = {
+            "query": (task + "\n" + base_context[:4000]).strip(),
+            "max_chars": memory_max_chars,
+            "coverage_manifest": manifest,
+            "output_mode": "canonical",
+        }
+        memory_raw = _execute_safe_tool("memory_wiki_pack_context", memory_args)
+        memory_text, memory_payload = _extract_context_text(memory_raw, memory_max_chars)
+        if (
+            isinstance(memory_raw, dict)
+            and (memory_raw.get("ok") is False or memory_raw.get("success") is False)
+        ) or memory_payload.get("success") is False or memory_payload.get("ok") is False:
+            error_text = (
+                memory_payload.get("error")
+                or (memory_raw.get("error") if isinstance(memory_raw, dict) else "")
+                or "unknown error"
+            )
+            raise RuntimeError(f"memory_wiki_pack_context failed: {error_text}")
+
+        result.update({
+            "status": "ready",
+            "coverage_manifest": manifest,
+            "code_context": result["code_context"],
+            "memory_context": memory_text,
+            "suppression_status": memory_payload.get("suppression_status", "unknown"),
+            "suppression_manifest": memory_payload.get("suppression_manifest"),
+        })
+        result["context_token_ledger"] = {
+            "code_context_tokens_estimated": len(result["code_context"]) // 4,
+            "memory_context_tokens_estimated": len(memory_text) // 4,
+            "dedup_saved_tokens": int(memory_payload.get("dedup_saved_tokens") or 0),
+            "coverage_entries": len(manifest.get("covered") or []),
+        }
+        _add_evidence(
+            ledger,
+            "cross_plugin_context",
+            "Code Shrinker coverage was passed to Memory Wiki before council execution.",
+            repository_id=repository_id or manifest.get("repository_id", ""),
+            coverage_entries=len(manifest.get("covered") or []),
+            dedup_saved_tokens=result["context_token_ledger"]["dedup_saved_tokens"],
+        )
+        return result
+    except Exception as exc:
+        result["status"] = "failed"
+        result["error"] = _truncate_text(str(exc), 1000)
+        _add_evidence(ledger, "cross_plugin_context_error", result["error"], required=mode == "required")
+        return result
+
+
+# ═══════════════════════════════════════════════════════════════
 #  Memory prefetch
 # ═══════════════════════════════════════════════════════════════
-def _prefetch_memory_context(task: str, context: str, max_chars: int, ledger: list[dict[str, Any]]) -> str:
+def _prefetch_memory_context(task: str, context: str, max_chars: int, ledger: list[dict[str, Any]], coverage_manifest: dict[str, Any] | None = None) -> str:
     query = (task + "\n" + context[:4000]).strip()
     if not query:
         return ""
-    result = _execute_safe_tool("memory_wiki_pack_context", {"query": query, "max_chars": max_chars})
+    payload = {"query": query, "max_chars": max_chars}
+    if coverage_manifest:
+        payload["coverage_manifest"] = coverage_manifest
+    result = _execute_safe_tool("memory_wiki_pack_context", payload)
     text = ""
     if isinstance(result, dict):
         if result.get("success") is False:
@@ -3772,8 +4038,8 @@ def handler(args=None, **_kw):
     namespace = f"omnicouncil:blackboard:{session_id}"
 
     # Provider data policy (P0 #6 fix)
-    provider_data_policy = str(args.get("provider_data_policy") or "public")
-    implicit_http_fallback = _normalise_bool(args.get("implicit_http_fallback"), True)
+    provider_data_policy = str(args.get("provider_data_policy") or "internal")
+    implicit_http_fallback = _normalise_bool(args.get("implicit_http_fallback"), False)
     
     # Run budget (P1 #7)
     budget = RunBudget(
@@ -3925,12 +4191,30 @@ def handler(args=None, **_kw):
             "evidence": ledger if return_evidence else [],
         })
 
-    # ── Memory prefetch
-    memory_context = ""
-    if auto_memory_context and memory_context_chars > 0:
+    # ── Cross-plugin context first, so Memory Wiki can suppress code already
+    # present in the Code Shrinker packet before any model receives the prompt.
+    cross_plugin_context = _prepare_cross_plugin_context(
+        args, task, context, memory_context_chars, ledger
+    )
+    if cross_plugin_context.get("status") == "failed" and cross_plugin_context.get("mode") == "required":
+        _ACTIVE_RUN_CTX.reset(_ctx_token)
+        return _json({
+            "status": "error",
+            "tool": "hermes_omnicouncil",
+            "version": VERSION,
+            "error": "cross_plugin_context_required_failed",
+            "detail": cross_plugin_context.get("error", "unknown integration error"),
+            "cross_plugin_context": cross_plugin_context,
+        })
+
+    code_context = str(cross_plugin_context.get("code_context") or "")
+    memory_context = str(cross_plugin_context.get("memory_context") or "")
+    if code_context:
+        context = (context + "\n\n---\nCurrent Code Shrinker packet:\n" + code_context) if context else ("Current Code Shrinker packet:\n" + code_context)
+    if not memory_context and auto_memory_context and memory_context_chars > 0:
         memory_context = _prefetch_memory_context(task, context, memory_context_chars, ledger)
-        if memory_context:
-            context = context + "\n\n---\nRelevant durable memory:\n" + memory_context if context else "Relevant durable memory:\n" + memory_context
+    if memory_context:
+        context = (context + "\n\n---\nRelevant durable memory (coverage-deduplicated):\n" + memory_context) if context else ("Relevant durable memory (coverage-deduplicated):\n" + memory_context)
 
     # ── Cache
     key = _cache_key(task, context, mode, {
@@ -3944,6 +4228,11 @@ def handler(args=None, **_kw):
         "plan_probe_decide": plan_probe_decide, "prosecutor_round": prosecutor_round, "compiler_judge": compiler_judge,
         "minimum_objections": minimum_objections, "save_council_lessons": save_council_lessons,
         "auto_debate": auto_debate, "verify_chain": verify_chain, "debate_rounds": debate_rounds,
+        "repository_id": str(args.get("repository_id") or ""),
+        "target_file": str(args.get("target_file") or ""),
+        "target_symbol": str(args.get("target_symbol") or ""),
+        "code_context_mode": str(args.get("code_context_mode") or "auto"),
+        "coverage_packet_id": str((cross_plugin_context.get("coverage_manifest") or {}).get("packet_id") or ""),
     }, manifest, default_model)
     cache_file = CACHE_DIR / f"{key}.json"
     if use_cache and cache_file.exists() and time.time() - cache_file.stat().st_mtime < cache_ttl_seconds:
@@ -4146,6 +4435,13 @@ def handler(args=None, **_kw):
         "claims": _claims_summary(ledger).get("by_status", {}),
         "dissent": dissent_report,
         "warnings": [],
+        "cross_plugin_context": {
+            "status": cross_plugin_context.get("status"),
+            "mode": cross_plugin_context.get("mode"),
+            "suppression_status": cross_plugin_context.get("suppression_status"),
+            "error": cross_plugin_context.get("error"),
+        },
+        "context_token_ledger": cross_plugin_context.get("context_token_ledger", {}),
     }
 
     if judge_error:
@@ -4197,6 +4493,10 @@ def handler(args=None, **_kw):
         "compiled_synthesis": compiled_synthesis,
         "tool_requests": tool_requests,
         "diagnostics": diagnostics,
+        "cross_plugin_context": {
+            key: value for key, value in cross_plugin_context.items()
+            if key not in {"code_context", "memory_context"}
+        },
         "editable_after": True,
     }
 
@@ -4645,3 +4945,5 @@ def register(ctx):
     #     schema=CODE_REVIEW_SCHEMA,
     #     handler=_handle_code_review,
     # )
+
+# HERMES-SECURITY-INTEGRATION-20260728: secure defaults are internal/no-fallback; see council_context.py.
