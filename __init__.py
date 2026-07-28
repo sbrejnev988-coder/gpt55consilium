@@ -56,22 +56,18 @@ def call_hermes_model(
         effective_provider = provider or (run_ctx.model_provider_map.get(model or "", None))
         # P0 fix: if provider unresolved AND policy is confidential → fail-closed
         if not effective_provider:
-            effective_provider = "deepseekproxy"  # Force default provider for custom proxy
-            policy = PROVIDER_DATA_POLICIES.get(run_ctx.provider_data_policy, PROVIDER_DATA_POLICIES["internal"])
-            if policy.get("allow_implicit_fallback") is False:
-                return {
-                    "error": "provider_unresolved_fail_closed",
-                    "detail": f"Policy '{run_ctx.provider_data_policy}' requires explicit provider. model={model} has no mapped provider.",
-                }
+            return {
+                "error": "provider_unresolved_fail_closed",
+                "detail": f"Policy '{run_ctx.provider_data_policy}' requires an explicit provider mapping for model={model}.",
+            }
         elif effective_provider:
             policy = PROVIDER_DATA_POLICIES.get(run_ctx.provider_data_policy, PROVIDER_DATA_POLICIES["internal"])
             allowed = policy.get("allowed_providers", ["local"])
             if effective_provider not in allowed and effective_provider != "local":
-                if not run_ctx.implicit_http_fallback:
-                    return {
-                        "error": f"provider_blocked_by_data_policy: {effective_provider} not in {allowed} (policy={run_ctx.provider_data_policy})",
-                        "fix": "Set implicit_http_fallback=true or adjust provider_data_policy",
-                    }
+                return {
+                    "error": f"provider_blocked_by_data_policy: {effective_provider} not in {allowed} (policy={run_ctx.provider_data_policy})",
+                    "fix": "Use an allowed provider; HTTP fallback never overrides the data policy",
+                }
         if run_ctx.is_cancelled():
             return {"error": "council_cancelled"}
         if run_ctx.deadline and time.time() > run_ctx.deadline:
@@ -83,8 +79,13 @@ def call_hermes_model(
     ctx = _RUNTIME_CTX
     if ctx is None or not hasattr(ctx, "llm"):
         # P0 #6: HTTP fallback must respect policy
-        if run_ctx is not None and not run_ctx.implicit_http_fallback:
-            return {"error": "implicit_http_fallback_disabled"}
+        if run_ctx is not None:
+            if not run_ctx.implicit_http_fallback:
+                return {"error": "implicit_http_fallback_disabled"}
+            policy = PROVIDER_DATA_POLICIES.get(run_ctx.provider_data_policy, PROVIDER_DATA_POLICIES["internal"])
+            http_provider = _os.environ.get("OMNICOUNCIL_HTTP_PROVIDER_ID", "").strip()
+            if run_ctx.provider_data_policy != "public" or not http_provider or http_provider not in policy.get("allowed_providers", []):
+                return {"error": "http_fallback_provider_not_allowed", "provider": http_provider}
         return _call_model_http(prompt, model or DEFAULT_MODEL, max_tokens, temperature, retries, timeout)
     for attempt in range(max(1, retries + 1)):
         try:
@@ -153,8 +154,13 @@ def call_hermes_model(
             else:
                 time.sleep(min(2 ** attempt, 8))
     # P0 #6: HTTP fallback after retries must respect policy
-    if run_ctx is not None and not run_ctx.implicit_http_fallback:
-        return {"error": "implicit_http_fallback_disabled"}
+    if run_ctx is not None:
+        if not run_ctx.implicit_http_fallback:
+            return {"error": "implicit_http_fallback_disabled"}
+        policy = PROVIDER_DATA_POLICIES.get(run_ctx.provider_data_policy, PROVIDER_DATA_POLICIES["internal"])
+        http_provider = _os.environ.get("OMNICOUNCIL_HTTP_PROVIDER_ID", "").strip()
+        if run_ctx.provider_data_policy != "public" or not http_provider or http_provider not in policy.get("allowed_providers", []):
+            return {"error": "http_fallback_provider_not_allowed", "provider": http_provider}
     return _call_model_http(prompt, model or DEFAULT_MODEL, max_tokens, temperature, 1, timeout)
 
 def _call_model_http(prompt: str, model: str, max_tokens: int, temperature: float, retries: int, timeout: int) -> dict[str, Any] | None:
@@ -184,7 +190,7 @@ def _call_model_http(prompt: str, model: str, max_tokens: int, temperature: floa
     return None
 
 # ── Backward compat: evey_utils override if available ──
-if _os.path.exists(_EVEY_UTILS_PATH):
+if _os.environ.get("OMNICOUNCIL_ALLOW_EVEY_UTILS", "0").lower() in {"1", "true", "yes"} and _os.path.exists(_EVEY_UTILS_PATH):
     _spec = _iu.spec_from_file_location("evey_utils", _EVEY_UTILS_PATH)
     _eu = _iu.module_from_spec(_spec)
     _spec.loader.exec_module(_eu)
@@ -218,22 +224,18 @@ else:
             effective_provider = provider or (run_ctx.model_provider_map.get(model or "", None))
             # P0 fix: fail-closed when provider unresolved under restrictive policy
             if not effective_provider:
-                effective_provider = "deepseekproxy"  # Force default provider for custom proxy
-                policy = PROVIDER_DATA_POLICIES.get(run_ctx.provider_data_policy, PROVIDER_DATA_POLICIES["internal"])
-                if policy.get("allow_implicit_fallback") is False:
-                    return {
-                        "error": "provider_unresolved_fail_closed",
-                        "detail": f"Policy '{run_ctx.provider_data_policy}' requires explicit provider.",
-                    }
+                return {
+                    "error": "provider_unresolved_fail_closed",
+                    "detail": f"Policy '{run_ctx.provider_data_policy}' requires an explicit provider mapping.",
+                }
             elif effective_provider:
                 policy = PROVIDER_DATA_POLICIES.get(run_ctx.provider_data_policy, PROVIDER_DATA_POLICIES["internal"])
                 allowed = policy.get("allowed_providers", ["local"])
                 if effective_provider not in allowed and effective_provider != "local":
-                    if not run_ctx.implicit_http_fallback:
-                        return {
-                            "error": f"provider_blocked_by_data_policy: {effective_provider} not in {allowed} (policy={run_ctx.provider_data_policy})",
-                            "fix": "Set implicit_http_fallback=true or adjust provider_data_policy",
-                        }
+                    return {
+                        "error": f"provider_blocked_by_data_policy: {effective_provider} not in {allowed} (policy={run_ctx.provider_data_policy})",
+                        "fix": "Use an allowed provider; HTTP fallback never overrides the data policy",
+                    }
         
         # ── P1 #8: Cancellation check ──
         if run_ctx is not None and run_ctx.is_cancelled():
@@ -302,11 +304,13 @@ else:
                     time.sleep(min(2 ** attempt, 8))
         
         # ── Ultimate fallback: direct HTTP (respects data policy) ──
-        if run_ctx is not None and not run_ctx.implicit_http_fallback:
-            return {
-                "error": "implicit_http_fallback_disabled",
-                "fix": "Set implicit_http_fallback=true in council args to enable HTTP fallback",
-            }
+        if run_ctx is not None:
+            if not run_ctx.implicit_http_fallback:
+                return {"error": "implicit_http_fallback_disabled"}
+            policy = PROVIDER_DATA_POLICIES.get(run_ctx.provider_data_policy, PROVIDER_DATA_POLICIES["internal"])
+            http_provider = _os.environ.get("OMNICOUNCIL_HTTP_PROVIDER_ID", "").strip()
+            if run_ctx.provider_data_policy != "public" or not http_provider or http_provider not in policy.get("allowed_providers", []):
+                return {"error": "http_fallback_provider_not_allowed", "provider": http_provider}
         return _call_model_http(prompt, model or DEFAULT_MODEL, max_tokens, temperature, 1, timeout)
 
     def _call_model_http(
@@ -4947,3 +4951,5 @@ def register(ctx):
     # )
 
 # HERMES-SECURITY-INTEGRATION-20260728: secure defaults are internal/no-fallback; see council_context.py.
+
+# HERMES-AUDIT-20260729: provider policy is authoritative; implicit HTTP is never an allow-list bypass.
